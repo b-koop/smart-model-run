@@ -1,0 +1,41 @@
+{
+  "name": "smart-model-run",
+  "version": "0.1.0",
+  "description": "Benchmark-driven smart model selection and fallback runner for agent workloads.",
+  "type": "module",
+  "license": "MIT",
+  "author": "b-koop",
+  "files": [
+    "dist/",
+    "README.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./smart-run": {
+      "types": "./dist/smart-run.d.ts",
+      "import": "./dist/smart-run.js"
+    },
+    "./model-rankings": {
+      "types": "./dist/model-rankings.d.ts",
+      "import": "./dist/model-rankings.js"
+    }
+  },
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "pnpm typecheck && vitest run",
+    "vitest": "vitest run",
+    "prepare": "pnpm build",
+    "prepublishOnly": "pnpm build && pnpm test",
+    "pack:check": "npm pack --dry-run"
+  },
+  "devDependencies": {
+    "@types/node": "^25.9.2",
+    "typescript": "^5.9.3",
+    "vitest": "latest"
+  }
+}
