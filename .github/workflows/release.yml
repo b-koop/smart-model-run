@@ -25,11 +25,14 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
-          registry-url: https://registry.npmjs.org
 
-      # Trusted publishing (OIDC) requires npm >= 11.5.1.
+      # Trusted publishing (OIDC) requires npm >= 11.5.1. Note that setup-node
+      # must NOT set registry-url: it writes an .npmrc with an _authToken
+      # placeholder, and npm then uses token auth instead of the OIDC exchange.
       - name: Upgrade npm
-        run: npm install -g npm@latest
+        run: |
+          npm install -g npm@latest
+          npm --version
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
