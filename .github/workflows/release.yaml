@@ -67,16 +67,12 @@ jobs:
               ;;
           esac
 
+      # The filename of this workflow must exactly match the workflow named in
+      # the npm trusted publisher config (release.yaml). npm matches on it and
+      # silently skips the OIDC exchange on a mismatch, failing with ENEEDAUTH.
       - name: Publish to npm
         if: steps.guard.outputs.publish == 'true'
-        run: |
-          if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
-            echo "OIDC token endpoint is available to this job."
-          else
-            echo "WARNING: ACTIONS_ID_TOKEN_REQUEST_URL is unset -- the job has no" \
-                 "OIDC token, so trusted publishing cannot work."
-          fi
-          npm publish
+        run: npm publish
 
       - name: Tag and create GitHub release
         if: steps.guard.outputs.publish == 'true'
