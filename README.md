@@ -18,6 +18,19 @@ For local development from `the-watch`:
 }
 ```
 
+## Releasing
+
+Publishing is automated. To cut a release:
+
+1. Bump `version` in `package.json` as part of your PR.
+2. Merge to `main`.
+3. CI typechecks, tests, builds, and publishes to npm, then tags `v<version>` and
+   opens a GitHub release.
+
+Merges that do not change `version` skip the publish step and still pass green. The
+workflow authenticates via npm trusted publishing (GitHub Actions OIDC), so there is no
+npm token in repository secrets and every release carries a provenance attestation.
+
 ## Usage
 
 ```ts

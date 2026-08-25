@@ -5,6 +5,7 @@
   "type": "module",
   "license": "MIT",
   "author": "b-koop",
+  "packageManager": "pnpm@11.13.1",
   "files": [
     "dist/",
     "README.md"
