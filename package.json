@@ -6,6 +6,14 @@
   "license": "MIT",
   "author": "b-koop",
   "packageManager": "pnpm@11.13.1",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/b-koop/smart-model-run.git"
+  },
+  "homepage": "https://github.com/b-koop/smart-model-run#readme",
+  "bugs": {
+    "url": "https://github.com/b-koop/smart-model-run/issues"
+  },
   "files": [
     "dist/",
     "README.md"
