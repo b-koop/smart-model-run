@@ -1,6 +1,6 @@
 {
   "name": "smart-model-run",
-  "version": "0.1.0",
+  "version": "0.2.1",
   "description": "Benchmark-driven smart model selection and fallback runner for agent workloads.",
   "type": "module",
   "license": "MIT",

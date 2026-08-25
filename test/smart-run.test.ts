@@ -1,9 +1,22 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const getRankingsMock = vi.hoisted(() => vi.fn());
+
+vi.mock("../src/model-rankings.js", async (importOriginal) => {
+	const actual =
+		await importOriginal<typeof import("../src/model-rankings.ts")>();
+	return {
+		...actual,
+		getRankings: getRankingsMock,
+	};
+});
+
 import {
 	pickModels,
 	pickModelsAcrossBudget,
 	smartRun,
 	formatSmartRunSummary,
+	createProviderTokenTracker,
 	type AgentRunner,
 	type SmartRunResult,
 } from "../src/smart-run.ts";
@@ -61,6 +74,137 @@ function failResult(msg = "boom"): SmartRunResult {
 		errorMessage: msg,
 	};
 }
+
+function quotaResult(msg = "Provider is out of tokens"): SmartRunResult {
+	return {
+		exitCode: 1,
+		stdout: "",
+		stderr: msg,
+		finalText: "",
+		errorMessage: msg,
+	};
+}
+
+beforeEach(() => {
+	getRankingsMock.mockReset();
+});
+
+// ── local mode ──
+
+describe("local model selection", () => {
+	it("only offers local provider selectors when local mode is requested", () => {
+		const table = makeTable([
+			makeModel({ name: "remote", vendor: "openai", costOutput: 0 }),
+			makeModel({ name: "ornith:7b", vendor: "ollama", costOutput: 0 }),
+			makeModel({
+				name: "qwen2.5-coder:14b",
+				vendor: "lmstudio",
+				costOutput: 0,
+			}),
+			makeModel({ name: "dev-model:8b", vendor: "local", costOutput: 0 }),
+		]);
+
+		const result = pickModels(table, "cheap", { local: true });
+
+		expect(result.map((entry) => entry.selector)).toContain("ollama/ornith:7b");
+		expect(result.map((entry) => entry.selector)).toContain(
+			"lmstudio/qwen2.5-coder:14b",
+		);
+		expect(result.map((entry) => entry.selector)).toContain(
+			"local/dev-model:8b",
+		);
+		expect(result.map((entry) => entry.selector)).not.toContain(
+			"openai/remote",
+		);
+		expect(
+			result.every((entry) =>
+				/^(ollama|lmstudio|local)\//.test(entry.selector),
+			),
+		).toBe(true);
+	});
+
+	it("prefers enumerable local registry models over ranked local candidates", () => {
+		const table = makeTable([
+			makeModel({ name: "ornith:35b", vendor: "ollama", costOutput: 0 }),
+			makeModel({ name: "remote", vendor: "openai", costOutput: 0 }),
+		]);
+		const registry = {
+			getAvailable: () => [
+				{ provider: "lmstudio", id: "workspace-code:7b", contextWindow: 4096 },
+				{ provider: "ollama", id: "project-instruct:14b", contextWindow: 8192 },
+				{ provider: "local", id: "reviewer:9b", contextWindow: 16384 },
+			],
+		};
+
+		const result = pickModels(table, "cheap", { local: true, registry });
+
+		expect(result.slice(0, 3).map((entry) => entry.selector)).toEqual([
+			"ollama/project-instruct:14b",
+			"local/reviewer:9b",
+			"lmstudio/workspace-code:7b",
+		]);
+		expect(
+			result.findIndex((entry) => entry.selector === "ollama/ornith:35b"),
+		).toBeGreaterThan(2);
+	});
+
+	it("ranks curated local models before uncurated larger models", () => {
+		const result = pickModels(makeTable([]), "cheap", {
+			local: true,
+			fallbackSelectors: ["ollama/random-code:70b", "ollama/qwen2.5-coder:7b"],
+		});
+
+		expect(result[0].selector).toBe("ollama/qwen2.5-coder:7b");
+	});
+
+	it("ranks larger local parameter counts before smaller peer models", () => {
+		const result = pickModels(makeTable([]), "cheap", {
+			local: true,
+			fallbackSelectors: ["ollama/generic:7b", "ollama/generic:13b"],
+		});
+
+		expect(result[0].selector).toBe("ollama/generic:13b");
+	});
+
+	it("ranks code and instruct local models before generic chat peers", () => {
+		const result = pickModels(makeTable([]), "cheap", {
+			local: true,
+			fallbackSelectors: ["ollama/generic-chat:7b", "ollama/code-instruct:7b"],
+		});
+
+		expect(result[0].selector).toBe("ollama/code-instruct:7b");
+	});
+
+	it("uses registry context window as the final local ranking tie-breaker", () => {
+		const registry = {
+			getAvailable: () => [
+				{ provider: "ollama", id: "peer-a:7b", contextWindow: 4096 },
+				{ provider: "ollama", id: "peer-b:7b", contextWindow: 32768 },
+			],
+		};
+
+		const result = pickModels(makeTable([]), "cheap", {
+			local: true,
+			registry,
+		});
+
+		expect(result[0].selector).toBe("ollama/peer-b:7b");
+	});
+
+	it("includes the default local fallback chain without enumerable registry models", () => {
+		const result = pickModels(makeTable([]), "cheap", { local: true });
+
+		expect(result.map((entry) => entry.selector).slice(0, 7)).toEqual([
+			"ollama/ornith:35b",
+			"ollama/qwen2.5-coder:32b",
+			"ollama/qwen2.5-coder:14b",
+			"ollama/ornith:9b",
+			"ollama/ornith:7b",
+			"ollama/qwen2.5-coder:7b",
+			"ollama/llama3.1:8b",
+		]);
+	});
+});
 
 // ── pickModels ──
 
@@ -280,6 +424,80 @@ describe("pickModelsAcrossBudget", () => {
 // ── smartRun ──
 
 describe("smartRun", () => {
+	it("runs local fallback candidates without fetching remote rankings", async () => {
+		getRankingsMock.mockRejectedValue(
+			new Error("remote rankings should not be fetched"),
+		);
+		const runner = vi
+			.fn<AgentRunner>()
+			.mockResolvedValueOnce(successResult("local done"));
+
+		const result = await smartRun({
+			budget: "cheap",
+			thinking: "off",
+			prompt: "test",
+			tools: ["read"],
+			cwd: "/tmp",
+			runner,
+			local: true,
+		});
+
+		expect(result.ok).toBe(true);
+		expect(result.finalModel).toBe("ollama/ornith:35b");
+		expect(getRankingsMock).not.toHaveBeenCalled();
+		expect(runner).toHaveBeenCalledWith(
+			expect.objectContaining({
+				model: "ollama/ornith:35b",
+				timeoutMs: 10 * 60_000,
+			}),
+		);
+	});
+
+	it("respects explicit timeout overrides in local mode", async () => {
+		const runner = vi
+			.fn<AgentRunner>()
+			.mockResolvedValueOnce(successResult("local done"));
+
+		await smartRun({
+			budget: "cheap",
+			thinking: "off",
+			prompt: "test",
+			tools: [],
+			cwd: "/tmp",
+			runner,
+			local: true,
+			timeoutMs: 12_345,
+		});
+
+		expect(runner).toHaveBeenCalledWith(
+			expect.objectContaining({ timeoutMs: 12_345 }),
+		);
+	});
+
+	it("runs enumerable local registry candidates before fallback candidates", async () => {
+		const runner = vi
+			.fn<AgentRunner>()
+			.mockResolvedValue(successResult("done"));
+		const registry = {
+			getAvailable: () => [
+				{ provider: "ollama", id: "workspace-code:13b", contextWindow: 8192 },
+			],
+		};
+
+		const result = await smartRun({
+			budget: "cheap",
+			thinking: "off",
+			prompt: "test",
+			tools: [],
+			cwd: "/tmp",
+			runner,
+			local: true,
+			modelRegistry: registry,
+		});
+
+		expect(result.finalModel).toBe("ollama/workspace-code:13b");
+	});
+
 	it("uses fallbackSelectors when no rankings available", async () => {
 		const runner = vi
 			.fn<AgentRunner>()
@@ -299,6 +517,106 @@ describe("smartRun", () => {
 		expect(result.ok).toBe(true);
 		expect(result.finalModel).toBe("openai/gpt-4o-mini");
 		expect(runner).toHaveBeenCalledOnce();
+	});
+
+	it("reroutes future calls away from providers that run out of tokens", async () => {
+		const providerTokenTracker = createProviderTokenTracker();
+		const firstRunner = vi
+			.fn<AgentRunner>()
+			.mockResolvedValueOnce(quotaResult("insufficient_quota: out of tokens"))
+			.mockResolvedValueOnce(successResult("ok from anthropic"));
+		const secondRunner = vi
+			.fn<AgentRunner>()
+			.mockResolvedValueOnce(successResult("ok without openai"));
+		const options = {
+			budget: "cheap" as const,
+			thinking: "off",
+			prompt: "test",
+			tools: [],
+			cwd: "/tmp",
+			fallbackSelectors: ["openai/empty", "anthropic/backup"],
+			_rankings: null,
+			providerTokenTracker,
+		};
+
+		const first = await smartRun({ ...options, runner: firstRunner });
+		const second = await smartRun({ ...options, runner: secondRunner });
+
+		expect(first.ok).toBe(true);
+		expect(first.attempts[0]).toMatchObject({
+			selector: "openai/empty",
+			outOfTokens: true,
+		});
+		expect(first.finalModel).toBe("anthropic/backup");
+		expect(second.attempts[0]).toMatchObject({
+			selector: "openai/empty",
+			status: "skipped",
+			outOfTokens: true,
+		});
+		expect(second.finalModel).toBe("anthropic/backup");
+		expect(secondRunner).toHaveBeenCalledOnce();
+		expect(secondRunner).toHaveBeenCalledWith(
+			expect.objectContaining({ model: "anthropic/backup" }),
+		);
+	});
+
+	it("skips later candidates from a provider after token exhaustion in the same run", async () => {
+		const runner = vi
+			.fn<AgentRunner>()
+			.mockResolvedValueOnce(quotaResult("credit balance is too low"))
+			.mockResolvedValueOnce(successResult("ok from other provider"));
+
+		const result = await smartRun({
+			budget: "cheap",
+			thinking: "off",
+			prompt: "test",
+			tools: [],
+			cwd: "/tmp",
+			runner,
+			fallbackSelectors: [
+				"openai/empty",
+				"openai/also-empty",
+				"anthropic/backup",
+			],
+			_rankings: null,
+		});
+
+		expect(result.finalModel).toBe("anthropic/backup");
+		expect(result.attempts.map((attempt) => attempt.status)).toEqual([
+			"failed",
+			"skipped",
+			"success",
+		]);
+		expect(result.attempts[1]).toMatchObject({
+			selector: "openai/also-empty",
+			outOfTokens: true,
+		});
+		expect(runner).toHaveBeenCalledTimes(2);
+	});
+
+	it("does not mark transient rate limits as out-of-token provider blocks", async () => {
+		const providerTokenTracker = createProviderTokenTracker();
+		const runner = vi
+			.fn<AgentRunner>()
+			.mockResolvedValueOnce(failResult("rate limited"))
+			.mockResolvedValueOnce(successResult("ok"));
+
+		const result = await smartRun({
+			budget: "cheap",
+			thinking: "off",
+			prompt: "test",
+			tools: [],
+			cwd: "/tmp",
+			runner,
+			fallbackSelectors: ["openai/rate-limited", "openai/retryable"],
+			_rankings: null,
+			providerTokenTracker,
+		});
+
+		expect(result.finalModel).toBe("openai/retryable");
+		expect(result.attempts[0].outOfTokens).toBe(false);
+		expect(providerTokenTracker.isOutOfTokens("openai")).toBe(false);
+		expect(runner).toHaveBeenCalledTimes(2);
 	});
 
 	it("falls back to next model on failure", async () => {
@@ -444,6 +762,113 @@ describe("smartRun", () => {
 		expect(result.noMatchReason).toBeDefined();
 		expect(runner).not.toHaveBeenCalled();
 	});
+	it("uses scoped models instead of falling back to ranked candidates", async () => {
+		const runner = vi
+			.fn<AgentRunner>()
+			.mockResolvedValue(successResult("scoped"));
+		const table = makeTable([
+			makeModel({
+				name: "higher-ranked",
+				score: 99,
+				costOutput: 1,
+				vendor: "openai",
+			}),
+			makeModel({
+				name: "chosen-scope",
+				score: 10,
+				costOutput: 100,
+				vendor: "anthropic",
+			}),
+		]);
+
+		const result = await smartRun({
+			budget: "cheap",
+			thinking: "off",
+			prompt: "test",
+			tools: [],
+			cwd: "/tmp",
+			runner,
+			fallbackSelectors: ["openai/fallback"],
+			scopedModels: [{ model: { provider: "anthropic", id: "chosen-scope" } }],
+			_rankings: table,
+		});
+
+		expect(result.ok).toBe(true);
+		expect(result.finalModel).toBe("anthropic/chosen-scope");
+		expect(runner).toHaveBeenCalledTimes(1);
+		expect(runner).toHaveBeenCalledWith(
+			expect.objectContaining({ model: "anthropic/chosen-scope" }),
+		);
+	});
+});
+
+// ── scoped model selection ──
+
+describe("scoped model selection", () => {
+	it("offers scoped models before stronger available models", () => {
+		const table = makeTable([
+			makeModel({
+				name: "global-best",
+				score: 99,
+				costOutput: 1,
+				vendor: "openai",
+			}),
+			makeModel({
+				name: "scoped-second",
+				score: 50,
+				costOutput: 20,
+				vendor: "google",
+			}),
+			makeModel({
+				name: "scoped-first",
+				score: 40,
+				costOutput: 30,
+				vendor: "anthropic",
+			}),
+		]);
+
+		const result = pickModels(table, "cheap", {
+			scopedModels: [
+				{ model: { provider: "anthropic", id: "scoped-first" } },
+				{ model: { provider: "google", id: "scoped-second" } },
+			],
+		});
+
+		expect(result.map((entry) => entry.selector)).toEqual([
+			"anthropic/scoped-first",
+			"google/scoped-second",
+		]);
+	});
+
+	it("falls back to ranked models when no scoped model is available", () => {
+		const table = makeTable([
+			makeModel({
+				name: "blocked",
+				score: 99,
+				costOutput: 1,
+				vendor: "openai",
+			}),
+			makeModel({
+				name: "global-best",
+				score: 90,
+				costOutput: 2,
+				vendor: "openai",
+			}),
+		]);
+		const registry = {
+			find: (_provider: string, id: string) =>
+				id === "missing-scope" || id === "blocked" ? null : { id },
+		};
+
+		const result = pickModels(table, "cheap", {
+			registry,
+			scopedModels: [{ model: { provider: "anthropic", id: "missing-scope" } }],
+		});
+
+		expect(result.map((entry) => entry.selector)).toEqual([
+			"openai/global-best",
+		]);
+	});
 });
 
 // ── selector parsing & model availability ──
@@ -451,7 +876,12 @@ describe("smartRun", () => {
 describe("selector parsing & model availability", () => {
 	it("models with unknown vendors get 'openrouter' prefix in selector", () => {
 		const table = makeTable([
-			makeModel({ name: "mystery-model", score: 80, costOutput: 3, vendor: "mistral" }),
+			makeModel({
+				name: "mystery-model",
+				score: 80,
+				costOutput: 3,
+				vendor: "mistral",
+			}),
 		]);
 		const result = pickModels(table, "mid");
 		expect(result).toHaveLength(1);
@@ -460,7 +890,12 @@ describe("selector parsing & model availability", () => {
 
 	it("models with 'kimi' vendor map to 'openrouter'", () => {
 		const table = makeTable([
-			makeModel({ name: "kimi-chat", score: 70, costOutput: 2, vendor: "kimi" }),
+			makeModel({
+				name: "kimi-chat",
+				score: 70,
+				costOutput: 2,
+				vendor: "kimi",
+			}),
 		]);
 		const result = pickModels(table, "mid");
 		expect(result[0].selector).toBe("openrouter/kimi-chat");
@@ -476,11 +911,22 @@ describe("selector parsing & model availability", () => {
 
 	it("registry returning falsy filters model out", () => {
 		const table = makeTable([
-			makeModel({ name: "blocked", score: 80, costOutput: 3, vendor: "openai" }),
-			makeModel({ name: "allowed", score: 70, costOutput: 4, vendor: "openai" }),
+			makeModel({
+				name: "blocked",
+				score: 80,
+				costOutput: 3,
+				vendor: "openai",
+			}),
+			makeModel({
+				name: "allowed",
+				score: 70,
+				costOutput: 4,
+				vendor: "openai",
+			}),
 		]);
 		const registry = {
-			find: (provider: string, id: string) => (id === "allowed" ? { id } : null),
+			find: (_provider: string, id: string) =>
+				id === "allowed" ? { id } : null,
 		};
 		const result = pickModels(table, "mid", { registry });
 		expect(result).toHaveLength(1);
@@ -489,7 +935,12 @@ describe("selector parsing & model availability", () => {
 
 	it("registry returning truthy keeps model in results", () => {
 		const table = makeTable([
-			makeModel({ name: "present", score: 80, costOutput: 3, vendor: "anthropic" }),
+			makeModel({
+				name: "present",
+				score: 80,
+				costOutput: 3,
+				vendor: "anthropic",
+			}),
 		]);
 		const registry = {
 			find: (_provider: string, _id: string) => ({ exists: true }),
@@ -505,17 +956,23 @@ describe("selector parsing & model availability", () => {
 			makeModel({ name: "b", score: 70, costOutput: 4, vendor: "anthropic" }),
 		]);
 		const registry = {};
-		const result = pickModels(table, "mid", { registry: registry as any });
+		const result = pickModels(table, "mid", { registry });
 		expect(result).toHaveLength(2);
 	});
 
 	it("models filtered by registry don't appear in results at all", () => {
 		const table = makeTable([
 			makeModel({ name: "gone", score: 90, costOutput: 2, vendor: "deepseek" }),
-			makeModel({ name: "stays", score: 60, costOutput: 3, vendor: "deepseek" }),
+			makeModel({
+				name: "stays",
+				score: 60,
+				costOutput: 3,
+				vendor: "deepseek",
+			}),
 		]);
 		const registry = {
-			find: (provider: string, id: string) => (id === "stays" ? true : undefined),
+			find: (_provider: string, id: string) =>
+				id === "stays" ? true : undefined,
 		};
 		const result = pickModels(table, "mid", { registry });
 		expect(result).toHaveLength(1);
@@ -541,14 +998,18 @@ describe("cost boundaries & degenerate inputs", () => {
 	});
 
 	it("model with costOutput exactly $15 IS included in mid tier", () => {
-		const table = makeTable([makeModel({ name: "boundary-15", costOutput: 15 })]);
+		const table = makeTable([
+			makeModel({ name: "boundary-15", costOutput: 15 }),
+		]);
 		const result = pickModels(table, "mid");
 		expect(result).toHaveLength(1);
 		expect(result[0].model.name).toBe("boundary-15");
 	});
 
 	it("model with costOutput $15.01 is NOT included in mid tier", () => {
-		const table = makeTable([makeModel({ name: "over-15", costOutput: 15.01 })]);
+		const table = makeTable([
+			makeModel({ name: "over-15", costOutput: 15.01 }),
+		]);
 		const result = pickModels(table, "mid");
 		expect(result).toHaveLength(0);
 	});
@@ -585,7 +1046,9 @@ describe("cost boundaries & degenerate inputs", () => {
 	});
 
 	it("very high cost (1000) only in high tier", () => {
-		const table = makeTable([makeModel({ name: "expensive", costOutput: 1000 })]);
+		const table = makeTable([
+			makeModel({ name: "expensive", costOutput: 1000 }),
+		]);
 		expect(pickModels(table, "cheap")).toHaveLength(0);
 		expect(pickModels(table, "mid")).toHaveLength(0);
 		expect(pickModels(table, "high")).toHaveLength(1);
