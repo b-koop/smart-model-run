@@ -69,7 +69,14 @@ jobs:
 
       - name: Publish to npm
         if: steps.guard.outputs.publish == 'true'
-        run: npm publish
+        run: |
+          if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+            echo "OIDC token endpoint is available to this job."
+          else
+            echo "WARNING: ACTIONS_ID_TOKEN_REQUEST_URL is unset -- the job has no" \
+                 "OIDC token, so trusted publishing cannot work."
+          fi
+          npm publish
 
       - name: Tag and create GitHub release
         if: steps.guard.outputs.publish == 'true'
